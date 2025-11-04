@@ -1,0 +1,555 @@
+================================================================================
+                    WORKBOX ARCHITECTURE SUMMARY
+================================================================================
+
+PROJECT: Flight Booking Application with Durable Agent Workflows
+STACK: Next.js 16 + React 19 + Vercel Workflow SDK + TypeScript + Tailwind v4
+
+================================================================================
+1. WORKFLOW ARCHITECTURE
+================================================================================
+
+[Client Browser]
+    |
+    | POST /api/chat (messages)
+    |
+    v
+[Next.js API Route: route.ts]
+    |
+    | workflow/api.start(chat, [messages])
+    |
+    v
+[Workflow Function: workflows/chat/index.ts]
+    |
+    "use workflow" ───────────────────────────────┐
+    |                                              |
+    v                                              |
+[DurableAgent]  ← model: bedrock/claude-4        |
+    |                                              |
+    +─> tools: flightBookingTools                 | Durable execution
+    |   - searchFlights                           | (survives timeouts)
+    |   - checkFlightStatus                       |
+    |   - getAirportInfo                          |
+    |   - bookFlight                              |
+    |   - checkBaggageAllowance                   |
+    |                                              |
+    | [Each tool = "use step" marked function]   |
+    | [Each step retries on transient errors]    |
+    |                                              |
+    +─> agent.stream({ messages, writable })    |
+        (streams results to client in real-time) ─┤
+                                                  |
+[Response Headers]                                |
+    x-workflow-run-id: <ID>  ─────────────────────┘
+    (client stores for recovery)
+
+    
+[Client receives streams]
+    |
+    | localStorage.setItem('active-workflow-run-id')
+    |
+    v
+[On network interrupt]
+    |
+    | GET /api/chat/[id]/stream?startIndex=N
+    |
+    v
+[getRun(id).getReadable()] ───> Resume from checkpoint
+    |
+    v
+[Stream continues to client]
+
+
+================================================================================
+2. DATA FLOW: USER MESSAGE -> AGENT -> TOOL -> RESPONSE
+================================================================================
+
+USER INPUT
+    "Book me the cheapest flight from SFO to LAX for July 27"
+    |
+    v
+useChat<MyUIMessage> hook (WorkflowChatTransport)
+    |
+    v
+sendMessage() → POST /api/chat
+    Request Body: {
+      messages: [
+        { id, role: 'user', parts: [{ type: 'text', text: '...' }], metadata }
+      ]
+    }
+    |
+    v
+chat() workflow executes
+    |
+    v
+DurableAgent processes message
+    |
+    +─> LLM decides: "I should search for flights"
+    |
+    v
+Tool Call: searchFlights({ from: 'SFO', to: 'LAX', date: '2025-07-27' })
+    |
+    | [Tool marked with "use step"]
+    | [Automatic retry if fails]
+    |
+    v
+Tool returns: { message: '...', flights: [...] }
+    |
+    v
+LLM generates response: "I found 3 flights. The cheapest is $249 on..."
+    |
+    v
+Stream chunks to client (x-ndjson):
+    1. { type: 'text', ... }
+    2. { type: 'tool-searchFlights', input: {...}, state: 'output-available', output: {...} }
+    3. { type: 'text', ... }
+    |
+    v
+CLIENT RENDERS
+    - Tool invocation (collapsible with input/output)
+    - Assistant response text
+    - Updates localStorage chat-history
+
+
+================================================================================
+3. COMPONENT HIERARCHY
+================================================================================
+
+<RootLayout>
+  <ChatPage> (app/page.tsx - "use client")
+    |
+    ├─ useChat() hook
+    |   ├─ transport: WorkflowChatTransport
+    |   ├─ messages, sendMessage, status
+    |   └─ localStorage management
+    |
+    ├─ <Conversation>  (StickToBottom wrapper)
+    |   |
+    |   └─ <ConversationContent>
+    |       |
+    |       └─ messages.map((message) =>
+    |           <div>
+    |             {/* Loading shimmer */}
+    |             <Shimmer>Thinking...</Shimmer>
+    |
+    |             <Message from={role}>
+    |               <MessageContent>
+    |                 {/* Text parts */}
+    |                 <Response>{part.text}</Response>
+    |
+    |                 {/* Tool invocations */}
+    |                 <Tool defaultOpen={...}>
+    |                   <ToolHeader type, state />
+    |                   <ToolContent>
+    |                     <ToolInput input={...} />
+    |                     <ToolOutput output={...} />
+    |                   </ToolContent>
+    |                 </Tool>
+    |
+    |                 {/* Data messages */}
+    |                 <div className="bg-blue">
+    |                   {data.message}
+    |                 </div>
+    |               </MessageContent>
+    |             </Message>
+    |           </div>
+    |         )
+    |   )
+    |   └─ <ConversationScrollButton />
+    |
+    ├─ <ChatInput>  (components/chat-input.tsx)
+    |   |
+    |   └─ <PromptInput>
+    |       ├─ <PromptInputTextarea ref={textareaRef} />
+    |       ├─ <PromptInputTools>
+    |       |   └─ <Button>New Chat</Button>
+    |       └─ <PromptInputSubmit status={status} />
+    |
+    └─ <Suggestions> (empty state)
+        └─ suggestion.map(s => <Suggestion>{s}</Suggestion>)
+
+
+COMPONENT FILE LOCATIONS:
+  conversation.tsx         ← Scroll management (StickToBottom)
+  message.tsx             ← Message bubble layout (user/assistant)
+  tool.tsx                ← Tool invocation display (collapsible)
+  prompt-input.tsx        ← Advanced input with file/attachment support
+  response.tsx            ← Text response wrapper
+  suggestion.tsx          ← Quick action button
+  shimmer.tsx             ← Loading pulse animation
+  chat-input.tsx          ← Top-level input wrapper
+
+  [Unused but available]
+  artifact.tsx            ← Generated content display
+  chain-of-thought.tsx    ← Reasoning chain visualization
+  reasoning.tsx           ← Extended thinking display
+  confirmation.tsx        ← User approval prompts
+  web-preview.tsx         ← Web content preview
+
+
+================================================================================
+4. API CONTRACT
+================================================================================
+
+POST /api/chat
+  Request:  POST /api/chat
+            Content-Type: application/json
+            { messages: UIMessage[] }
+
+  Response: 200 OK
+            Content-Type: application/x-ndjson
+            x-workflow-run-id: <uuid>
+            
+            Stream of chunks (one per line):
+            {"id":"...", "type":"text", "text":"..."}
+            {"type":"data-workflow","data":{"message":"..."}}
+            {"type":"tool-searchFlights","toolCallId":"...","input":{...},...}
+            {"type":"tool-searchFlights","toolCallId":"...","output":{...},...}
+            ...
+
+
+GET /api/chat/[id]/stream
+  Request:  GET /api/chat/abc123/stream?startIndex=42
+            
+  Response: 200 OK
+            Content-Type: application/x-ndjson
+            
+            Stream continuing from startIndex
+            [same format as above]
+
+
+================================================================================
+5. STATE MANAGEMENT
+================================================================================
+
+CLIENT STATE (Distributed):
+  ├─ useChat() hook (from @ai-sdk/react)
+  |  ├─ messages: MyUIMessage[]
+  |  ├─ sendMessage(msg)
+  |  ├─ stop()
+  |  └─ status: 'idle' | 'submitted' | 'streaming'
+  |
+  ├─ localStorage.getItem('chat-history')
+  |  └─ JSON.stringify(messages) - Persisted chat
+  |
+  └─ localStorage.getItem('active-workflow-run-id')
+     └─ UUID - For reconnection on network failure
+
+SERVER STATE:
+  ├─ Workflow SDK (internal)
+  |  ├─ Persistent execution state (Vercel KV)
+  |  ├─ Step completion status
+  |  ├─ Tool invocation history
+  |  └─ Readable stream position
+  |
+  ├─ DurableAgent state
+  |  ├─ Conversation history
+  |  ├─ Tool results
+  |  └─ System prompt
+  |
+  └─ Tool state (mock data)
+     └─ Generated flight data, status, bookings
+
+
+================================================================================
+6. EXTERNAL INTEGRATIONS
+================================================================================
+
+MODEL / AI:
+  └─ AWS Bedrock
+     └─ bedrock/claude-4-sonnet-20250514-v1
+        └─ Tool calling, streaming, reasoning
+
+FRAMEWORKS:
+  ├─ Vercel Workflow SDK
+  |  ├─ @workflow/ai: DurableAgent, WorkflowChatTransport
+  |  ├─ workflow: getWritable, FatalError, "use workflow" directives
+  |  └─ workflow/next: withWorkflow() plugin
+  |
+  ├─ Vercel AI SDK (@ai-sdk/react)
+  |  ├─ useChat hook
+  |  ├─ convertToModelMessages
+  |  ├─ createUIMessageStreamResponse
+  |  └─ Message type definitions
+  |
+  └─ OpenTelemetry
+     ├─ @opentelemetry/api
+     └─ @vercel/otel (tracing/observability)
+
+UI / COMPONENTS:
+  ├─ Radix UI (primitives)
+  ├─ Tailwind CSS v4 (styling)
+  ├─ Lucide React (icons)
+  ├─ Motion (animations)
+  ├─ cmdk (command palette)
+  └─ use-stick-to-bottom (scroll behavior)
+
+UTILITIES:
+  ├─ TypeScript 5 (types)
+  ├─ Zod (schema validation)
+  ├─ nanoid (ID generation)
+  ├─ Shiki (syntax highlighting)
+  └─ Biome (linting/formatting)
+
+
+================================================================================
+7. KEY FILES & THEIR ROLES
+================================================================================
+
+WORKFLOW LAYER:
+  workflows/chat/index.ts
+    ├─ Main chat() function marked with "use workflow"
+    ├─ Instantiates DurableAgent
+    ├─ Manages writable stream to client
+    └─ System prompt and tool selection
+
+  workflows/chat/steps/tools.ts
+    ├─ 5 tool implementations (all marked with "use step")
+    ├─ Tool schemas (Zod objects)
+    ├─ Mock data generation
+    └─ System prompt definition
+
+API LAYER:
+  app/api/chat/route.ts
+    └─ POST handler: start new workflow
+
+  app/api/chat/[id]/stream/route.ts
+    └─ GET handler: resume workflow stream
+
+UI LAYER:
+  app/page.tsx
+    ├─ Main ChatPage component
+    ├─ useChat hook with WorkflowChatTransport
+    ├─ Message rendering logic
+    └─ Tool output rendering (custom renderToolOutput function)
+
+  components/chat-input.tsx
+    ├─ Input wrapper
+    └─ Delegates to PromptInput
+
+  components/ai-elements/
+    ├─ conversation.tsx     - Auto-scrolling container
+    ├─ message.tsx         - Message bubble
+    ├─ tool.tsx            - Tool display
+    ├─ prompt-input.tsx    - Advanced input form
+    ├─ [30+ more]          - Specialized rendering components
+
+TYPE / SCHEMA LAYER:
+  schemas/chat.ts
+    └─ MyUIMessage type definition
+
+CONFIG:
+  next.config.ts     - withWorkflow() plugin registration
+  tsconfig.json      - "workflow" plugin for directives
+  biome.json         - Code formatting rules
+
+
+================================================================================
+8. EXECUTION FLOW: FROM USER INPUT TO RENDERED OUTPUT
+================================================================================
+
+[t=0] User types: "Book me the cheapest flight from SFO to LAX"
+[t=1] User clicks Send button
+[t=2] ChatInput.onSubmit() calls sendMessage({ text: "...", metadata })
+[t=3] useChat hook (WorkflowChatTransport) intercepts
+[t=4] POST /api/chat with { messages: [...] }
+      
+[t=5] Server: route.ts receives request
+      ├─ Extracts messages from body
+      ├─ Calls workflow/api.start(chat, [messages])
+      └─ Gets back: { readable, runId }
+
+[t=6] Server: chat() workflow begins execution
+      ├─ "use workflow" directive activates durability
+      ├─ DurableAgent instantiated
+      ├─ getWritable() stream obtained
+      └─ agent.stream({ messages, writable })
+
+[t=7] Server: Agent processes message
+      ├─ Sends to Claude via AWS Bedrock
+      ├─ Claude decides to use searchFlights tool
+      └─ Agent calls tool with input params
+
+[t=8] Server: searchFlights() tool executes
+      ├─ "use step" marks this as atomic
+      ├─ Generates mock flight data
+      └─ Returns result to agent
+
+[t=9] Server: Chunks streamed to client (writable.write())
+      └─ Chunk 1: { type: 'tool-searchFlights', state: 'output-available', ... }
+
+[t=10] Client: WorkflowChatTransport receives chunk
+       ├─ Parses x-ndjson
+       ├─ Updates useChat state (messages)
+       ├─ Triggers onChatSendMessage callback
+       └─ Stores workflow run ID in localStorage
+
+[t=11] Client: ChatPage component re-renders
+       ├─ Iterates messages.map()
+       ├─ For each message.parts.map()
+       ├─ Detects part.type === 'tool-searchFlights'
+       ├─ Calls renderToolOutput(part)
+       └─ Returns <Tool><ToolHeader/><ToolContent>...</Tool>
+
+[t=12] Browser: DOM updated
+       ├─ New tool invocation appears (collapsed)
+       ├─ User can click to expand
+       ├─ Sees JSON input/output
+       └─ Scroll auto-advances to bottom
+
+[t=13] Server: Agent continues (Claude sees tool result)
+       ├─ Processes flight data
+       ├─ Generates response text
+       └─ Streams back next chunk
+
+[t=14] Server: Chunk 2: { type: 'text', text: "I found 3 flights..." }
+
+[t=15] Client: Receives text chunk
+       ├─ Updates messages state
+       ├─ ChatPage re-renders
+       ├─ Detects part.type === 'text'
+       ├─ Renders <Response>{part.text}</Response>
+       └─ Appends to message thread
+
+[t=16] Stream ends
+       ├─ Server marks workflow complete
+       ├─ Client calls onChatEnd()
+       ├─ localStorage.removeItem('active-workflow-run-id')
+       └─ Chat status returns to 'idle'
+
+[t=17] User can type next message, cycle repeats
+
+
+================================================================================
+9. RECOVERY / RESUMPTION FLOW
+================================================================================
+
+[Network fails during streaming]
+    |
+    v
+Client loses connection (socket error)
+    |
+    ├─ active-workflow-run-id still in localStorage
+    ├─ chat-history saved
+    └─ WorkflowChatTransport.resume = true
+
+    |
+    v
+User sees reconnecting indicator (or just waits)
+    |
+    v
+Transport auto-retries (maxConsecutiveErrors: 5)
+    |
+    v
+prepareReconnectToStreamRequest() callback
+    ├─ Reads workflow-run-id from localStorage
+    ├─ Looks up current startIndex from local messages
+    └─ Returns: GET /api/chat/[id]/stream?startIndex=42
+
+    |
+    v
+Server: GET /api/chat/[id]/stream handler
+    ├─ Retrieves run by ID (workflow/api.getRun)
+    ├─ Gets readable stream from startIndex
+    └─ Returns remaining chunks
+
+    |
+    v
+Client continues receiving stream
+    ├─ Updates messages state
+    ├─ Renders new chunks
+    └─ User doesn't lose progress
+
+    |
+    v
+Stream completes (either now or originally planned time)
+    |
+    v
+Workflow ends normally
+    ├─ Client calls onChatEnd()
+    ├─ localStorage cleaned up
+    └─ Chat is "done"
+
+
+================================================================================
+10. KEY CONCEPTS
+================================================================================
+
+DURABLE WORKFLOWS:
+  A workflow that can survive function timeouts and network interruptions
+  by checkpointing state and allowing resume from the last checkpoint.
+  
+  "use workflow" ────────┐
+                        ├─ Vercel Workflow SDK directives
+  "use step"  ──────────┤  that enable automatic persistence
+                        │
+  FatalError ───────────┘  and recovery
+
+TOOLS vs STEPS:
+  Tool: ← What the LLM can call (e.g., searchFlights)
+  Step: ← Individual atomic operations within a workflow
+
+STREAMING vs POLLING:
+  This app uses streaming (x-ndjson) not polling
+  └─ Server pushes chunks as they're generated
+  └─ Client receives in real-time
+  └─ Better UX for long-running operations
+
+WRITABLE vs READABLE:
+  Writable:  server-side, write chunks to be sent to client
+  Readable:  client-side, read stream from server
+  
+WORKFLOWCHAT TRANSPORT:
+  Custom transport layer in @ai-sdk/react
+  ├─ Handles x-workflow-run-id header extraction
+  ├─ Manages resume/reconnection logic
+  ├─ Converts x-ndjson to UIMessage chunks
+  └─ Integrates with localStorage for recovery
+
+
+================================================================================
+RECOMMENDATIONS FOR EXTENSION
+================================================================================
+
+1. CANVAS / VISUAL WORKFLOW BUILDER
+   - Add @xyflow/react (already installed!)
+   - Let users drag-and-drop tools to build workflows
+   - Visualize agent execution in real-time
+
+2. MAKE AGENT GENERIC
+   - Extract tool definitions from hardcoded flight booking
+   - Create AgentConfig interface
+   - Allow UI to configure tools dynamically
+   - Switch between different domain agents
+
+3. PERSISTENCE & DATABASE
+   - Add Drizzle ORM (mentioned in global instructions)
+   - Store chat history in database (not just localStorage)
+   - Create conversation management UI
+
+4. AUTHENTICATION
+   - Add better-auth (from global instructions)
+   - User accounts, conversation ownership
+   - API key management for external services
+
+5. ADVANCED AI FEATURES
+   - Enable chain-of-thought display (components exist!)
+   - Show reasoning/extended thinking
+   - Display artifacts (long-form generated content)
+   - Add citations/sources
+
+6. FILE UPLOADS
+   - Infrastructure exists in PromptInput
+   - Connect to workflow for file processing
+   - Add file preview UI
+
+7. MONITORING & OBSERVABILITY
+   - Leverage @vercel/otel hooks that are already there
+   - Dashboard for workflow metrics
+   - Error tracking and retry analytics
+
+8. MODEL SWITCHING
+   - Currently hardcoded to Bedrock Claude
+   - Add model selector UI
+   - Support multiple providers (OpenAI, Anthropic, etc.)
+
